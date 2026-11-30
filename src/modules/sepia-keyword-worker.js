@@ -35,7 +35,7 @@
  * side, reported in moduleInfo.version and not refused. A file with no
  * number predates them and is reported as null.
  */
-const KWS_VERSION = "0.1.4";
+const KWS_VERSION = "0.2.1";
 let versions = null;            // {worker, decision, wasm}, once loaded
 
 /* The decision layer lives in sepia-kws/kws-decision.js, because the
@@ -100,7 +100,7 @@ let supersedeSeconds = -1;
 
 // --- the module ---------------------------------------------------------
 let api = null;                 // the WASM exports
-let audioView, scoresView, meterView;   // views onto its memory, made once
+let audioView, scoresView, partialView, meterView;   // views onto its memory, made once
 let keywords = [], thresholds = [];
 // Each keyword's own shadow and calibrated gap, as the module chose them
 // with its thresholds; see kws_shadow() in src/wasm_api.c. A shadow set
@@ -118,18 +118,24 @@ let frontEndF32 = false;        // the mel in float32 rather than float64
 let carryFrames = false;        // and carried between overlapping windows
 
 /*
- * The streaming encoder, if the page asked for it and the module has it.
+ * The streaming encoder, where its thresholds are counted and the module
+ * has it.
  *
  * `carryFrames` carries the front end's mel frames between overlapping
  * windows, which is exact. The ring carries the encoder's columns too -
  * a hop in, an embedding out, each layer keeping what it computed last
- * time - and that is twice as fast again. It is not exact, and that is
- * why it is asked for rather than switched on by finding it: a window
+ * time - and that is twice as fast again. It is not exact: a window
  * scored by the ring has the real audio to its left where the windowed
- * path has zeros, so the two answer slightly different questions. On
- * real capture the worst disagreement measured is 0.04 in a cosine and
- * the events land on the same grid, but "slightly different" is not a
- * thing to decide on somebody's behalf from here.
+ * path has zeros, so the two answer slightly different questions, and
+ * the ring's thresholds are counted through the ring (FORMAT.md, "The
+ * gate comes from the group").
+ *
+ * So it is found rather than only asked for, but found on the
+ * thresholds and not on the export: left to the worker, a run takes the
+ * ring when every keyword has its own threshold for it under the run's
+ * conditions, and the windowed path otherwise. A file without ring
+ * groups would run the ring on its windowed numbers, at up to four times
+ * the false alarms. `true` and `false` from the host always win.
  *
  * It also costs a continuity the windowed path does not need. Every hop
  * must go in, in order, or the ring holds columns computed from audio
@@ -137,7 +143,7 @@ let carryFrames = false;        // and carried between overlapping windows
  * gate, and that is where it turns out not to be a cost at all - see
  * `gateOpenedAtSample`.
  */
-let useRing = false;            // what the page asked for
+let useRing = null;             // what the page asked for; null: found
 let ringOn = false;             // and what the module can actually do
 
 /*
@@ -287,6 +293,8 @@ let enrollments = [];
 function bindViews() {
     audioView = new Float32Array(api.memory.buffer, api.kws_audio_ptr(), windowSamples);
     scoresView = new Float64Array(api.memory.buffer, api.kws_scores_ptr(), keywords.length);
+    partialView = new Int32Array(api.memory.buffer, api.kws_partial_match_ptr(),
+                                 keywords.length);
     meterView = new Float32Array(api.memory.buffer, api.kws_meter_ptr(),
                                  api.kws_meter_capacity());
 }
@@ -513,7 +521,7 @@ function sensitivityProblem(n) {
         return "sensitivity is 1 (strictest) to 5 (loosest), not " + n;
     }
     if (!levels.some((l) => l && l[n] !== null)) {
-        return "no keyword in this enrollment carries sensitivity levels";
+        return "no keyword in this enrollment carries sensitivity " + n;
     }
     for (let i = 0; i < levels.length; i++) {
         if (levels[i] && levels[i][n] !== null && shadowThreshold !== undefined
@@ -619,10 +627,11 @@ function moduleInfo() {
             // should be able to say which it was.
             frontEndF32: frontEndF32,
             carryFrames: carryFrames,
-            // The streaming encoder: asked for with useRing, and true
-            // only if the module exports it. A page that asked and got
-            // false is running on a module built before it existed,
-            // which is worth being able to see from outside.
+            // The streaming encoder: true only if the module exports it,
+            // and - unless useRing said - only if every keyword has its
+            // own thresholds for it. A page that asked and got false is
+            // running on a module built before it existed, which is
+            // worth being able to see from outside.
             streaming: ringOn,
             // The capture high-pass, asked for by default and true only
             // if the module exports it. A page running an older module
@@ -790,6 +799,7 @@ function composeRunId() {
  */
 function setPrototypes(bytes) {
     if (!api) return;
+    const wasRing = ringOn;
     try {
         const refused = loadEnrollments(bytes);
         if (refused) {
@@ -812,6 +822,9 @@ function setPrototypes(bytes) {
         // every score bar and in every event it emitted. Its thresholds
         // replace any the setup asked for: those were about the old one.
         thresholdOverrides = null;
+        // The run init() starts below decides on the ring again, and the
+        // numbers read here are the ones it will run on.
+        ringOn = ringWanted();
         readKeywords();
 
         /*
@@ -849,6 +862,8 @@ function setPrototypes(bytes) {
         gateIsOpen = true;   // whoever was listening still is
         emit({ moduleState: 2, moduleInfo: moduleInfo(), changed: "enrollment" });
     } catch (err) {
+        // The ring was not reset, so it goes on as it was.
+        ringOn = wasRing;
         sendError("KeywordSetupException",
             "could not load the enrollment: " + String(err && err.message || err));
     }
@@ -1214,8 +1229,9 @@ function constructWorker(options) {
         return;
     }
     emitWindowScores = !!setup.emitWindowScores;
-    // Off unless asked for. See the note above `useRing`.
-    useRing = !!setup.useRing;
+    // Found unless said. See the note above `useRing`.
+    useRing = setup.useRing === undefined || setup.useRing === null
+        ? null : !!setup.useRing;
     // On unless refused. See the note above `useHighpass`.
     useHighpass = setup.useHighpass === undefined || !!setup.useHighpass;
     // Which calibrated budget to run at, when the model carries more
@@ -1393,6 +1409,19 @@ function constructWorker(options) {
     });
 }
 
+/* Whether the next run takes the ring: said by the host, or - left to the
+ * worker - when every keyword has thresholds of its own for it under the
+ * run's conditions. The module answers that by choosing: how many
+ * keywords fell back to the default point, or -1 for a refusal, which the
+ * read after this one reports. */
+function ringWanted() {
+    return useRing !== false && frontEndF32 && !!api.kws_ring_reset
+        && !!api.kws_ring_push && !!api.kws_ring_score
+        && (useRing === true
+            || api.kws_calibration_select(1, falseAlarmsPerHour,
+                                          persistenceSeconds) === 0);
+}
+
 function init() {
     if (inputSampleSize > processBufferSize) {
         throwAs("BufferSizeException", "Processor 'bufferSize' has to be at least "
@@ -1462,13 +1491,16 @@ function init() {
     }
     if (api.kws_mel_cache_reset) api.kws_mel_cache_reset();
     carryFrames = frontEndF32 && !!api.kws_compute_score_at;
-    ringOn = useRing && frontEndF32 && !!api.kws_ring_reset
-        && !!api.kws_ring_push && !!api.kws_ring_score;
-    if (ringOn && api.kws_ring_reset() !== 0) ringOn = false;
     highpassOn = useHighpass && !!api.kws_highpass_set
         && !!api.kws_highpass_audio
         && api.kws_highpass_set(captureSampleRate) === 0;
     if (highpassOn && api.kws_highpass_restart) api.kws_highpass_restart();
+    // After the high-pass, which is one of the conditions the ring's
+    // thresholds are asked under. Here, so that every run decides again:
+    // a swap to an enrollment without ring groups goes back to whole
+    // windows, and back again.
+    ringOn = ringWanted();
+    if (ringOn && api.kws_ring_reset() !== 0) ringOn = false;
     // Again now that the conditions are settled: the first read happened
     // while loading, before useRing and useHighpass had been applied.
     readKeywords();
@@ -1686,20 +1718,41 @@ function pushHop(hopEnd) {
  * produced the numbers: the record, the events and the clips. */
 function recordScores(windowEnd, count) {
     const scores = new Array(count);
-    for (let i = 0; i < count; i++) scores[i] = scoresView[i];
+    const partial = new Array(count);
+    for (let i = 0; i < count; i++) {
+        scores[i] = scoresView[i];
+        partial[i] = partialView[i] !== 0;
+    }
     const listened = windowsScored * hopSeconds;
     const named = {};
     for (let i = 0; i < count; i++) named[keywords[i]] = Math.round(scores[i] * 1e4) / 1e4;
-
-    if (emitWindowScores) {
-        emit({ moduleEvent: true, kwsWindow: { at_seconds: round2(listened), scores: named } });
-    }
 
     timeline.push([round2(listened), named]);
     const timelineMax = Math.ceil((clipPreSeconds + clipPostSeconds + 2.0) / hopSeconds);
     while (timeline.length > timelineMax) timeline.shift();
 
-    const events = decider.update(scores, listened);
+    const events = decider.update(scores, listened, partial);
+
+    /*
+     * Each keyword's score and state on this window (KWS_STATES in
+     * kws-decision.js), before any detection it caused. Only here: a
+     * client that does not ask for emitWindowScores never sees a
+     * keyword `rejected` by the cut rule, since a rejection sends no
+     * message of its own - it is the absence of a detection.
+     */
+    if (emitWindowScores) {
+        const states = {};
+        for (let i = 0; i < count; i++) {
+            states[keywords[i]] = {
+                score: named[keywords[i]],
+                partialMatch: partial[i],
+                state: KWS_STATES[decider.states[i]],
+                stateCode: decider.states[i]
+            };
+        }
+        emit({ moduleEvent: true, kwsWindow: { atSeconds: round2(listened),
+                                               keywords: states } });
+    }
     for (const event of events) {
         const i = event.keyword;
         const over = event.over_threshold;
@@ -1717,8 +1770,8 @@ function recordScores(windowEnd, count) {
                 score: Math.round(scores[i] * 1e4) / 1e4,
                 threshold: thresholds[i],
                 scores: named,
-                at_seconds: round2(listened),
-                wall_clock: stamp
+                atSeconds: round2(listened),
+                wallClock: stamp
             });
         }
 
@@ -1830,10 +1883,10 @@ function checkGlitch() {
     if (emitGlitchWindows || (over && !inGlitch)) {
         emit({ moduleEvent: true, kwsGlitch: {
             r: Math.round(r * 1e3) / 1e3,
-            at_seconds: round2(listened),
+            atSeconds: round2(listened),
             over: over,
             threshold: glitchThreshold,
-            calibrated_for_this_input: false
+            calibratedForThisInput: false
         } });
     }
     if (over) {
@@ -2088,6 +2141,7 @@ function release(options) {
     history = null;
     audioView = null;
     scoresView = null;
+    partialView = null;
     pending = [];
     timeline = [];
     emit({ moduleState: 9 });

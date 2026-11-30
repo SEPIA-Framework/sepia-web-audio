@@ -36,7 +36,8 @@
 		#kwsScores .kw-name { width: 110px; overflow-wrap: anywhere; }
 		#kwsScores .kw-bar { position: relative; flex: 1; height: 16px; background: #eee; border: 1px solid #ccc; }
 		#kwsScores .kw-fill { position: absolute; top: 0; bottom: 0; left: 0; width: 0; background: #9bb; }
-		#kwsScores .kw-fill.over { background: #d33; }
+		#kwsScores .kw-fill.verifying, #kwsScores .kw-fill.rejected { background: #e6b400; }
+		#kwsScores .kw-fill.triggered { background: #27ae60; }
 		/* wider than the line they draw, so that a pointer can find the title */
 		#kwsScores .kw-tick { position: absolute; top: 0; bottom: 0; width: 7px; opacity: 0.35;
 			transform: translateX(-50%); background: linear-gradient(#000, #000) center / 1px 100% no-repeat; }
@@ -92,7 +93,17 @@
 			<option value="4" selected>4 - regular (default)</option>
 			<option value="5">5 - permissive</option>
 		</select></div>
+		<div class="group"><label>Gate:</label><select id="kwsGate">
+			<option value="" selected>as calibrated (default)</option>
+			<option value="0.2">3 windows (0.2 s)</option>
+			<option value="0.3">4 windows (0.3 s)</option>
+			<option value="0.4">5 windows (0.4 s)</option>
+		</select></div>
 	</div>
+	<p class="note">The gate is how long a keyword has to stay above its threshold before it fires.
+	Shorter answers sooner, about a tenth of a second per window; each gate has thresholds of its
+	own, so a level fires about as often on speech without keywords. "As calibrated" runs each
+	keyword's default, 0.4 s for the shipped ones. Applies on <b>Create</b>.</p>
 
 	<h2>Control</h2>
 	<p class="note">Create pipeline → Listen/Stop → Release when done</p>
@@ -110,8 +121,10 @@
 	<h2>Scores</h2>
 	<p class="note">Each bar shows the score of the latest window, the dark mark the threshold in
 	force and the faint ticks the thresholds of the five sensitivity levels (hover for the values).
-	A keyword without levels has no ticks. The bars apply on <b>Create</b>: without them the worker
-	sends no message per window.</p>
+	A keyword without levels has no ticks. A bar turns yellow above the mark while the keyword has
+	not fired - until it has stayed there for the gate, or for as long as only a part of the word
+	matched better than all of it ("held back" in the log) - and green once it fired. The bars
+	apply on <b>Create</b>: without them the worker sends no message per window.</p>
 	<div class="section">
 		<div class="group"><label>Score bars:</label><input id="kwsScoreBars" type="checkbox" checked></div>
 	</div>
@@ -304,24 +317,33 @@
 			row.appendChild(bar);
 			row.appendChild(score);
 			scoresElement.appendChild(row);
-			scoreRows.push({name: name, threshold: threshold, fill: fill, score: score});
+			scoreRows.push({name: name, threshold: threshold, fill: fill, score: score, state: "scanning"});
 		});
 		showScores(null);
 	}
 
-	//null empties the bars, e.g. while the gate is closed
-	function showScores(scores){
+	//kwsWindow.keywords: {name: {score, partialMatch, state, stateCode}}, the state one of
+	//scanning, verifying, rejected, triggered. null empties the bars, e.g. while the gate is closed.
+	function showScores(keywords){
 		scoreRows.forEach(function(row){
-			var v = scores? scores[row.name] : undefined;
-			if (typeof v != "number"){
+			var k = keywords? keywords[row.name] : undefined;
+			if (!k || typeof k.score != "number"){
 				row.fill.style.width = "0";
 				row.fill.className = "kw-fill";
 				row.score.textContent = scoreBarsOn? "-" : "off";
+				row.state = "scanning";
 				return;
 			}
-			row.fill.style.width = (Math.max(0, Math.min(1, v)) * 100) + "%";
-			row.fill.className = "kw-fill" + (v >= row.threshold? " over" : "");
-			row.score.textContent = v.toFixed(4);
+			row.fill.style.width = (Math.max(0, Math.min(1, k.score)) * 100) + "%";
+			row.fill.className = "kw-fill " + k.state;
+			row.fill.title = k.state;
+			row.score.textContent = k.score.toFixed(4);
+			//The worker sends no message of its own when the cut rule holds a keyword back.
+			if (k.state == "rejected" && row.state != "rejected"){
+				addMessage("Held back", {keyword: row.name, score: k.score,
+					why: "a part of the word matched better than all of it"});
+			}
+			row.state = k.state;
 		});
 	}
 
@@ -339,14 +361,14 @@
 	function onKwsMessage(data){
 		if (!data) return;
 		if (data.moduleEvent && data.kwsWindow){
-			showScores(data.kwsWindow.scores);
+			showScores(data.kwsWindow.keywords);
 		//2: a changed sensitivity started a new run with other thresholds
 		}else if ((data.moduleState == 1 || data.moduleState == 2) && data.moduleInfo){
 			lastInfo.module = data.moduleInfo;
 			buildScoreRows(data.moduleInfo);
 			showInfo();
 		}else if (data.keyword){
-			addMessage("DETECTION", {keyword: data.keyword, uiName: data.uiName, score: data.score, threshold: data.threshold, at_seconds: data.at_seconds});
+			addMessage("DETECTION", {keyword: data.keyword, uiName: data.uiName, score: data.score, threshold: data.threshold, atSeconds: data.atSeconds});
 			detectionElement.textContent = (data.uiName || data.keyword) + " (score " + data.score + ", threshold " + data.threshold + ")";
 			detectionElement.className = "hit";
 			setTimeout(function(){ detectionElement.className = ""; }, 600);
@@ -398,7 +420,10 @@
 				+ " | resampling: " + mi.resampling
 				+ " | inputIsFloat32: " + mi.inputIsFloat32
 				+ " | simd: " + mi.simd
-				+ " | streaming: " + mi.streaming);
+				+ " | streaming: " + mi.streaming
+				+ " | calibrated: " + mi.calibrated);
+			lines.push("gate: " + mi.minConsecutive + " windows (hop " + mi.hopSamples + " samples)"
+				+ " | refractory: " + mi.refractorySeconds + " s");
 			lines.push("keywords: " + JSON.stringify(mi.keywords)
 				+ " | sensitivity: " + mi.sensitivity
 				+ " | thresholds: " + JSON.stringify(mi.thresholds));
@@ -437,6 +462,7 @@
 		var resampleQuality = chain.speexResampling? +document.getElementById("kwsResampleQuality").value : DEFAULT_RESAMPLE_QUALITY;
 		var bufferSize = +document.getElementById("kwsBufferSize").value || 512;
 		var sensitivity = +document.getElementById("kwsSensitivity").value;
+		var gate = document.getElementById("kwsGate").value;
 		var keywords = selectedKeywords();
 		if (!keywords.length){
 			addMessage("ERROR - Select at least one keyword");
@@ -501,10 +527,11 @@
 						inputSampleSize: bufferSize,
 						bufferSize: bufferSize,
 						sendClips: false,
-						useRing: true,
+						//useRing left out: the streaming encoder wherever every keyword has thresholds for it
 						model: MODEL,
 						keywords: keywords.map(function(kw){ return kw.name; }),
 						sensitivity: sensitivity,
+						persistenceSeconds: (gate? +gate : undefined),		//undefined: as calibrated
 						emitWindowScores: document.getElementById("kwsScoreBars").checked
 					}
 				}

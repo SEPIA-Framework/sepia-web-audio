@@ -14,7 +14,7 @@
 /* The release this file belongs to. The worker, this file and the .wasm
  * are copied into SEPIA together and carry one number, from VERSION; the
  * worker reads it and refuses a copy it cannot work with. */
-var KWS_DECISION_VERSION = "0.1.4";
+var KWS_DECISION_VERSION = "0.2.1";
 
 /* The decision layer is detector.py's, transcribed. The numbers in it
  * were measured and the reasons are worth carrying across: two
@@ -30,9 +30,17 @@ function PersistenceGate(threshold, minConsecutive, refractorySeconds) {
     this._blockedUntil = -Infinity;
 }
 
+/* Seconds within which `now` counts as having reached the end of a
+ * block. A refractory period is a whole number of hops, so a keyword
+ * that stays above its threshold meets that end exactly, and which side
+ * of it `now` rounds to depends on how the caller's clock was computed;
+ * src/decision.c, kws_gate_update(), carries the same tolerance. */
+var KWS_TIME_EPSILON = 1e-9;
+
 PersistenceGate.prototype.update = function (score, now) {
     this._run = score >= this.threshold ? this._run + 1 : 0;
-    if (this._run < this.minConsecutive || now < this._blockedUntil) return false;
+    if (this._run < this.minConsecutive
+            || now < this._blockedUntil - KWS_TIME_EPSILON) return false;
     this._blockedUntil = now + this.refractorySeconds;
     this._run = 0;
     return true;
@@ -120,6 +128,24 @@ function windowsForSpan(seconds, hopSeconds) {
  * them; a keyword enrolled by hand has no second point to measure a gap
  * against, and then it is the highest score as it was.
  */
+/*
+ * What a keyword is doing on the latest window, for a client that wants
+ * to show it: the index is the `stateCode` the worker sends.
+ *
+ *   scanning   below its threshold
+ *   verifying  above it, for fewer windows than the gate asks for
+ *   rejected   above it for as long as the gate asks, but a part of the
+ *              word matched better somewhere in that run (the cut rule),
+ *              so it did not fire; until the score drops below the
+ *              threshold, or it fires after all
+ *   triggered  it fired; until its refractory period is over
+ *
+ * Read against the raw score and the operating threshold, not after
+ * arbitration: a keyword that lost a contested window to another is
+ * still above its own threshold, and that is what a bar shows.
+ */
+var KWS_STATES = ["scanning", "verifying", "rejected", "triggered"];
+
 function Decider(thresholds, shadow, minConsecutive, refractorySeconds, gaps) {
     this.thresholds = Array.prototype.slice.call(thresholds);
     this.shadows = this.thresholds.map(function (t, i) {
@@ -134,18 +160,35 @@ function Decider(thresholds, shadow, minConsecutive, refractorySeconds, gaps) {
     this.detect = this.thresholds.map(function (t) {
         return new PersistenceGate(t, minConsecutive, refractorySeconds);
     });
+    this.minConsecutive = minConsecutive;
+    // One KWS_STATES index per keyword, as of the last update().
+    this.states = this.thresholds.map(function () { return 0; });
+    this._rawRun = this.states.slice();     // windows above the threshold
+    this._validRun = this.states.slice();   // ... of them with no partial match
+    this._rejected = this.states.map(function () { return false; });
 }
 
 /* One window of scores to however many events it caused, in keyword
  * order. A window where both gates fire is one event and not two, which
  * is what leaves a production configuration - the shadow at the
- * operating threshold - exactly what it was. */
-Decider.prototype.update = function (scores, now) {
-    const gated = arbitrate(scores, this.thresholds, this.gaps);
+ * operating threshold - exactly what it was.
+ *
+ * `partial`, when given, is the module's partial-match flag per keyword
+ * (kws_partial_match_ptr()): a flagged window counts as -1, below every
+ * threshold, for the arbitration and for both gates, as src/decision.c
+ * does; an event keeps the raw score. */
+Decider.prototype.update = function (scores, now, partial) {
+    let use = scores;
+    if (partial) {
+        use = new Array(scores.length);
+        for (let i = 0; i < scores.length; i++) use[i] = partial[i] ? -1.0 : scores[i];
+    }
+    const gated = arbitrate(use, this.thresholds, this.gaps);
     const out = [];
     for (let i = 0; i < this.gates.length; i++) {
         const kept = this.gates[i].update(gated[i], now);
         const fired = this.detect[i].update(gated[i], now);
+        this._follow(i, scores[i], !!(partial && partial[i]), fired, now);
         if (!kept && !fired) continue;
         out.push({
             keyword: i,
@@ -157,11 +200,26 @@ Decider.prototype.update = function (scores, now) {
     return out;
 };
 
+/* Keyword i's state after this window; see KWS_STATES. The runs restart
+ * when it fires, as the gate's own run does. */
+Decider.prototype._follow = function (i, score, flagged, fired, now) {
+    const above = score >= this.thresholds[i];
+    this._rawRun[i] = above ? this._rawRun[i] + 1 : 0;
+    this._validRun[i] = above && !flagged ? this._validRun[i] + 1 : 0;
+    if (!above || fired) this._rejected[i] = false;
+    if (fired) this._rawRun[i] = this._validRun[i] = 0;
+    else if (this._rawRun[i] >= this.minConsecutive
+             && this._validRun[i] < this.minConsecutive) this._rejected[i] = true;
+    this.states[i] = now < this.detect[i]._blockedUntil - KWS_TIME_EPSILON ? 3
+        : this._rejected[i] ? 2 : above ? 1 : 0;
+};
+
 if (typeof module !== "undefined" && module.exports) {
     module.exports = {
         PersistenceGate: PersistenceGate,
         arbitrate: arbitrate,
         Decider: Decider,
+        KWS_STATES: KWS_STATES,
         windowsForSpan: windowsForSpan,
         KWS_DECISION_VERSION: KWS_DECISION_VERSION
     };
